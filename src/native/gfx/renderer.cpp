@@ -7,6 +7,33 @@
 #include <cstring>
 #include <fstream>
 
+#ifdef PLATFORM_VITA
+#include <vitaGL.h>
+
+// vitaGL copies the whole texture when glTexSubImage2D hits a recently drawn one (1 MB
+// for the message window). Write only the changed rows into its memory instead.
+// The GPU may still be reading it for the previous frame: a one-frame tear is possible.
+static bool write_texture_in_place(SDL_Texture* tex, const SDL_Rect& r, const uint8_t* src, int src_pitch) {
+	if (SDL_GL_BindTexture(tex, nullptr, nullptr) != 0) return false; // also flushes queued draws
+	const SceGxmTexture* gxm = vglGetGxmTexture(GL_TEXTURE_2D);
+	uint8_t* dst = static_cast<uint8_t*>(vglGetTexDataPointer(GL_TEXTURE_2D));
+	// Only the layout this code understands: linear RGBA8, rows aligned to 8 texels.
+	bool ok = gxm && dst && sceGxmTextureGetType(gxm) == SCE_GXM_TEXTURE_LINEAR &&
+			  sceGxmTextureGetFormat(gxm) == SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR &&
+			  static_cast<int>(sceGxmTextureGetWidth(gxm)) >= r.x + r.w &&
+			  static_cast<int>(sceGxmTextureGetHeight(gxm)) >= r.y + r.h;
+	if (ok) {
+		const size_t stride = static_cast<size_t>((sceGxmTextureGetWidth(gxm) + 7) & ~7u) * 4;
+		dst += static_cast<size_t>(r.y) * stride + static_cast<size_t>(r.x) * 4;
+		for (int y = 0; y < r.h; ++y, dst += stride, src += src_pitch) {
+			std::memcpy(dst, src, static_cast<size_t>(r.w) * 4);
+		}
+	}
+	SDL_GL_UnbindTexture(tex);
+	return ok;
+}
+#endif
+
 Renderer::~Renderer() {
 	shutdown();
 }
@@ -272,7 +299,20 @@ SDL_Texture* Renderer::sync_texture(int canvas_id, const Canvas2D& canvas) {
 		bool has_dirty = canvas.consume_dirty_rect(dx, dy, dw, dh);
 		// Note: Vita's opengles (vitaGL) SDL2 backend can return -1 from SDL_UpdateTexture
 		// on ABGR8888 UI textures even when the upload succeeds, so ignore the return code.
-		if (cur.version == 0 || canvas.is_half_res() || !has_dirty || (dw == canvas.width() && dh == canvas.height())) {
+		bool written = false;
+#ifdef PLATFORM_VITA
+		// Only a recently drawn texture pays for the copy; new and idle ones go through SDL.
+		if (cur.version != 0 && frame_num_ - cur.last_used_frame <= 4 && fmt == PixelFormat::RGBA8888 &&
+			!canvas.is_half_res() && !canvas.is_file_backed()) {
+			SDL_Rect r{0, 0, pw, ph};
+			if (has_dirty) r = SDL_Rect{dx, dy, dw, dh};
+			const uint8_t* ptr = canvas.pixels() + (static_cast<size_t>(r.y) * pw + r.x) * bpp;
+			written = write_texture_in_place(cur.tex, r, ptr, pitch);
+		}
+#endif
+		if (written) {
+			// Already in texture memory.
+		} else if (cur.version == 0 || canvas.is_half_res() || !has_dirty || (dw == canvas.width() && dh == canvas.height())) {
 			SDL_UpdateTexture(cur.tex, nullptr, canvas.pixels(), pitch);
 		} else {
 			SDL_Rect r{dx, dy, dw, dh};
