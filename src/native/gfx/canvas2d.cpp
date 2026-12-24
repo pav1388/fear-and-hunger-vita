@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <mutex>
 #include <unordered_map>
 
@@ -43,23 +44,36 @@ struct CachedGlyph {
 };
 
 FontData g_font;
-std::unordered_map<uint64_t, CachedGlyph> g_glyph_cache;
+// LRU: most recently used at the front of the list; the map points into it.
+constexpr size_t kGlyphCacheMax = 2048;
+using GlyphList = std::list<std::pair<uint64_t, CachedGlyph>>;
+GlyphList g_glyph_lru;
+std::unordered_map<uint64_t, GlyphList::iterator> g_glyph_cache;
+// Horizontal squeeze (maxWidth) is cached in 1/64 steps; 64 = not squeezed.
+constexpr int kSqueezeSteps = 64;
 
-inline uint64_t make_glyph_key(uint32_t cp, int size_q, int outline) {
-	return (static_cast<uint64_t>(cp & 0xFFFFFFu) << 16) |
+inline uint64_t make_glyph_key(uint32_t cp, int size_q, int outline, int squeeze_q) {
+	return (static_cast<uint64_t>(squeeze_q & 0x7Fu) << 40) |
+		   (static_cast<uint64_t>(cp & 0xFFFFFFu) << 16) |
 		   (static_cast<uint64_t>(size_q & 0xFFFu) << 4) |
 		   static_cast<uint64_t>(outline & 0xFu);
 }
 
-const CachedGlyph& get_cached_glyph(uint32_t cp, float font_size, float scale, int outline) {
+// The reference stays valid until the next call.
+const CachedGlyph& get_cached_glyph(uint32_t cp, float font_size, float scale, int outline,
+									int squeeze_q) {
 	int size_q = std::max(1, static_cast<int>(std::round(font_size * 2.0f)));
 	int out_clamped = std::max(0, std::min(8, outline));
-	uint64_t key = make_glyph_key(cp, size_q, out_clamped);
+	uint64_t key = make_glyph_key(cp, size_q, out_clamped, squeeze_q);
 	auto it = g_glyph_cache.find(key);
-	if (it != g_glyph_cache.end()) return it->second;
+	if (it != g_glyph_cache.end()) {
+		g_glyph_lru.splice(g_glyph_lru.begin(), g_glyph_lru, it->second);
+		return it->second->second;
+	}
 
-	if (g_glyph_cache.size() >= 2048) {
-		g_glyph_cache.clear();
+	if (g_glyph_cache.size() >= kGlyphCacheMax) {
+		g_glyph_cache.erase(g_glyph_lru.back().first);
+		g_glyph_lru.pop_back();
 	}
 
 	CachedGlyph g{};
@@ -67,7 +81,8 @@ const CachedGlyph& get_cached_glyph(uint32_t cp, float font_size, float scale, i
 	stbtt_GetCodepointHMetrics(&g_font.info, static_cast<int>(cp), &g.adv, &lsb);
 
 	int gw = 0, gh = 0, xoff = 0, yoff = 0;
-	unsigned char* bmp = stbtt_GetCodepointBitmap(&g_font.info, scale, scale,
+	const float scale_x = scale * static_cast<float>(squeeze_q) / kSqueezeSteps;
+	unsigned char* bmp = stbtt_GetCodepointBitmap(&g_font.info, scale_x, scale,
 												  static_cast<int>(cp), &gw, &gh, &xoff, &yoff);
 	if (bmp && gw > 0 && gh > 0) {
 		if (out_clamped == 0) {
@@ -107,8 +122,9 @@ const CachedGlyph& get_cached_glyph(uint32_t cp, float font_size, float scale, i
 	}
 	if (bmp) stbtt_FreeBitmap(bmp, nullptr);
 
-	auto res = g_glyph_cache.emplace(key, std::move(g));
-	return res.first->second;
+	g_glyph_lru.emplace_front(key, std::move(g));
+	g_glyph_cache.emplace(key, g_glyph_lru.begin());
+	return g_glyph_lru.front().second;
 }
 
 uint32_t next_utf8(const std::string& s, size_t& i) {
@@ -182,6 +198,7 @@ bool Canvas2D::load_default_font(const std::string& ttf_path) {
 		g_font.ascii_adv[cp] = adv;
 	}
 	g_glyph_cache.clear();
+	g_glyph_lru.clear();
 	g_font.loaded = true;
 	platform::log_info("Loaded font: %s", ttf_path.c_str());
 	return true;
@@ -1243,7 +1260,12 @@ void Canvas2D::draw_text_impl(const std::string& text, float x, float y, float m
 	size_t i = 0;
 	uint32_t prev = 0;
 	int outline = is_stroke ? std::max(1, static_cast<int>(std::round(state_.line_width * 0.45f))) : 0;
-	bool use_cache = (x_scale > 0.999f);
+	const bool squeezed = x_scale <= 0.999f;
+	// Rounded down so a cached glyph is never wider than the exact squeeze.
+	const int squeeze_q = squeezed
+		? std::max(1, static_cast<int>(x_scale * kSqueezeSteps))
+		: kSqueezeSteps;
+	const float advance_scale = squeezed ? scale * x_scale : scale;
 
 	int dmin_x = width_, dmin_y = height_, dmax_x = 0, dmax_y = 0;
 
@@ -1253,67 +1275,30 @@ void Canvas2D::draw_text_impl(const std::string& text, float x, float y, float m
 			pen_x += stbtt_GetCodepointKernAdvance(&g_font.info, static_cast<int>(prev), static_cast<int>(cp)) * scale * x_scale;
 		}
 
-		if (use_cache) {
-			const CachedGlyph& g = get_cached_glyph(cp, state_.font_size, scale, outline);
-			if (!g.alpha.empty()) {
-				int base_px = static_cast<int>(std::floor(pen_x)) + g.xoff;
-				int base_py = static_cast<int>(std::floor(baseline_y)) + g.yoff;
-				if (base_px < dmin_x) dmin_x = base_px;
-				if (base_py < dmin_y) dmin_y = base_py;
-				if (base_px + g.gw > dmax_x) dmax_x = base_px + g.gw;
-				if (base_py + g.gh > dmax_y) dmax_y = base_py + g.gh;
+		const CachedGlyph& g = get_cached_glyph(cp, state_.font_size, scale, outline,
+											   squeeze_q);
+		if (!g.alpha.empty()) {
+			int base_px = static_cast<int>(std::floor(pen_x)) + g.xoff;
+			int base_py = static_cast<int>(std::floor(baseline_y)) + g.yoff;
+			if (base_px < dmin_x) dmin_x = base_px;
+			if (base_py < dmin_y) dmin_y = base_py;
+			if (base_px + g.gw > dmax_x) dmax_x = base_px + g.gw;
+			if (base_py + g.gh > dmax_y) dmax_y = base_py + g.gh;
 
-				const uint8_t* alpha_ptr = g.alpha.data();
-				for (int gy = 0; gy < g.gh; ++gy) {
-					int py = base_py + gy;
-					if (py < 0 || py >= height_) continue;
-					const uint8_t* row = alpha_ptr + static_cast<size_t>(gy) * g.gw;
-					for (int gx = 0; gx < g.gw; ++gx) {
-						uint8_t cov = row[gx];
-						if (cov == 0) continue;
-						RGBA px_col{color.r, color.g, color.b, static_cast<uint8_t>((color.a * cov) / 255)};
-						blend_pixel(base_px + gx, py, px_col);
-					}
+			const uint8_t* alpha_ptr = g.alpha.data();
+			for (int gy = 0; gy < g.gh; ++gy) {
+				int py = base_py + gy;
+				if (py < 0 || py >= height_) continue;
+				const uint8_t* row = alpha_ptr + static_cast<size_t>(gy) * g.gw;
+				for (int gx = 0; gx < g.gw; ++gx) {
+					uint8_t cov = row[gx];
+					if (cov == 0) continue;
+					RGBA px_col{color.r, color.g, color.b, static_cast<uint8_t>((color.a * cov) / 255)};
+					blend_pixel(base_px + gx, py, px_col);
 				}
 			}
-			pen_x += g.adv * scale;
-		} else {
-			int adv = 0, lsb = 0;
-			stbtt_GetCodepointHMetrics(&g_font.info, static_cast<int>(cp), &adv, &lsb);
-
-			int gw = 0, gh = 0, xoff = 0, yoff = 0;
-			unsigned char* bmp = stbtt_GetCodepointBitmap(&g_font.info, scale * x_scale, scale,
-														  static_cast<int>(cp), &gw, &gh, &xoff, &yoff);
-			if (bmp) {
-				int base_px = static_cast<int>(std::floor(pen_x)) + xoff;
-				int base_py = static_cast<int>(std::floor(baseline_y)) + yoff;
-				if (base_px - outline < dmin_x) dmin_x = base_px - outline;
-				if (base_py - outline < dmin_y) dmin_y = base_py - outline;
-				if (base_px + gw + outline > dmax_x) dmax_x = base_px + gw + outline;
-				if (base_py + gh + outline > dmax_y) dmax_y = base_py + gh + outline;
-
-				for (int gy = 0; gy < gh; ++gy) {
-					for (int gx = 0; gx < gw; ++gx) {
-						uint8_t cov = bmp[gy * gw + gx];
-						if (cov == 0) continue;
-						RGBA px_col{color.r, color.g, color.b, static_cast<uint8_t>((color.a * cov) / 255)};
-						if (outline == 0) {
-							blend_pixel(base_px + gx, base_py + gy, px_col);
-						} else {
-							for (int oy = -outline; oy <= outline; ++oy) {
-								for (int ox = -outline; ox <= outline; ++ox) {
-									if (ox * ox + oy * oy <= outline * outline + 1) {
-										blend_pixel(base_px + gx + ox, base_py + gy + oy, px_col);
-									}
-								}
-							}
-						}
-					}
-				}
-				stbtt_FreeBitmap(bmp, nullptr);
-			}
-			pen_x += adv * scale * x_scale;
 		}
+		pen_x += g.adv * advance_scale;
 		prev = cp;
 	}
 	if (dmin_x < dmax_x && dmin_y < dmax_y) {
