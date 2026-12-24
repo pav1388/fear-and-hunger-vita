@@ -558,6 +558,28 @@
 			var _ceCursor = 0;
 			var _cePartial = -1;   // index of the common event currently cut off part-way
 
+			// Game_Interpreter.setup() preloads images by walking the list and every common event
+			// it calls. Pollers restart constantly, so walk each list once per map visit.
+			var _imgMapId = -1, _imgVisit = 0;
+			var _origRequestImages = global.Game_Interpreter && global.Game_Interpreter.requestImages;
+			if (typeof _origRequestImages === 'function') {
+				global.Game_Interpreter.requestImages = function(list, commonList) {
+					// commonList is set on the recursive calls of a walk already in progress.
+					if (!list || commonList) return _origRequestImages.apply(this, arguments);
+					var mapId = global.$gameMap ? global.$gameMap.mapId() : 0;
+					if (mapId !== _imgMapId) {
+						_imgMapId = mapId;
+						_imgVisit++;
+					}
+					if (list._mvImgVisit === _imgVisit) return;
+					_origRequestImages.apply(this, arguments);
+					// Non-enumerable: a running list is serialized into saves.
+					Object.defineProperty(list, '_mvImgVisit', {
+						value: _imgVisit, enumerable: false, writable: true, configurable: true
+					});
+				};
+			}
+
 			// Game_Interpreter.update()'s loop with a deadline. checkFreeze() is deliberately not
 			// called: its only purpose is runaway protection, which the deadline now provides.
 			//
