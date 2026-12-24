@@ -35,6 +35,13 @@ using mv_config::kSePcmCacheMaxEntries;
 namespace {
 constexpr double kSlowLoadMs = 4.0;
 constexpr uint32_t kLoadStatsInterval = 64;
+
+// True when the length stored in the OGG already rules out the PCM cache, so the
+// full decode would be thrown away. Unknown length (0) still decodes.
+bool too_long_for_pcm_cache(stb_vorbis* v) {
+	const uint64_t frames = stb_vorbis_stream_length_in_samples(v);
+	return frames * 2 * sizeof(int16_t) > kSePcmMaxEntryBytes;
+}
 } // namespace
 
 std::shared_ptr<const std::vector<int16_t>> AudioEngine::decode_to_pcm(
@@ -585,7 +592,20 @@ int AudioEngine::load(const std::string& full_path) {
 		// Small enough to be worth decoding once and caching as PCM. Every later play
 		// of this path then costs a shared_ptr copy instead of a Vorbis setup parse.
 		// Decoded outside mu_: this is the slow call we are trying to stop repeating.
-		if (ogg_ptr->size() <= kSePcmMaxSrcBytes) {
+		int err = 0;
+		stb_vorbis* v = nullptr;
+		bool try_pcm = ogg_ptr->size() <= kSePcmMaxSrcBytes;
+		if (try_pcm) {
+			v = stb_vorbis_open_memory(
+				ogg_ptr->data(), static_cast<int>(ogg_ptr->size()), &err, nullptr);
+			if (v && too_long_for_pcm_cache(v)) {
+				try_pcm = false;  // keep v for the Vorbis path below
+			} else if (v) {
+				stb_vorbis_close(v);
+				v = nullptr;
+			}
+		}
+		if (try_pcm) {
 			int rate = 44100;
 			auto pcm = decode_to_pcm(*ogg_ptr, rate);
 			if (pcm) {
@@ -632,9 +652,10 @@ int AudioEngine::load(const std::string& full_path) {
 		}
 
 		// Open stb_vorbis ONCE outside the audio mutex
-		int err = 0;
-		stb_vorbis* v = stb_vorbis_open_memory(
-			ogg_ptr->data(), static_cast<int>(ogg_ptr->size()), &err, nullptr);
+		if (!v) {
+			v = stb_vorbis_open_memory(
+				ogg_ptr->data(), static_cast<int>(ogg_ptr->size()), &err, nullptr);
+		}
 		if (!v) {
 			platform::log_error("stb_vorbis_open_memory failed (%d) for %s", err, full_path.c_str());
 			return 0;
