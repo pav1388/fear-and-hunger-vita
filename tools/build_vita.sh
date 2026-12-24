@@ -32,10 +32,17 @@ fi
 
 python3 tools/js_compile.py "$@"
 
+# Release builds log errors only; --debug keeps the full log.
+errors_only=ON
+for arg in "$@"; do
+	if [ "${arg}" = "--debug" ]; then errors_only=OFF; fi
+done
+
 cmake -B build/vita \
 	-DCMAKE_TOOLCHAIN_FILE="${VITASDK}/share/vita.toolchain.cmake" \
 	-DVITA=ON \
-	-DCMAKE_BUILD_TYPE=Release
+	-DCMAKE_BUILD_TYPE=Release \
+	-DMV_ERRORS_ONLY="${errors_only}"
 cmake --build build/vita -j"$(nproc)"
 
 cp build/vita/funger.vpk build/funger.vpk

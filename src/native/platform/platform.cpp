@@ -763,6 +763,10 @@ double frame_cap() {
 static std::mutex g_log_mu;
 
 void log_info(const char* fmt, ...) {
+#ifdef MV_ERRORS_ONLY
+	(void)fmt; // release build: only log_error writes
+	return;
+#endif
 	std::lock_guard<std::mutex> lock(g_log_mu);
 	va_list ap;
 	va_start(ap, fmt);
