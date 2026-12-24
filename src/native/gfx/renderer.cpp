@@ -9,11 +9,64 @@
 
 #ifdef PLATFORM_VITA
 #include <vitaGL.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+
+// Expands a row of RGB565 or RGBA4444 pixels to RGBA8888 bytes (replicating the high bits).
+static void expand_row(const uint8_t* src, uint8_t* dst, int w, bool rgb565) {
+	int x = 0;
+#ifdef __ARM_NEON
+	if (rgb565) {
+		for (; x + 8 <= w; x += 8) {
+			const uint16x8_t v = vreinterpretq_u16_u8(vld1q_u8(src + x * 2));
+			uint8x8x4_t p;
+			p.val[0] = vshrn_n_u16(v, 8);
+			p.val[0] = vsri_n_u8(p.val[0], p.val[0], 5);
+			p.val[1] = vshrn_n_u16(v, 3);
+			p.val[1] = vsri_n_u8(p.val[1], p.val[1], 6);
+			p.val[2] = vmovn_u16(vshlq_n_u16(v, 3));
+			p.val[2] = vsri_n_u8(p.val[2], p.val[2], 5);
+			p.val[3] = vdup_n_u8(255);
+			vst4_u8(dst + x * 4, p);
+		}
+	} else {
+		for (; x + 8 <= w; x += 8) {
+			const uint8x8x2_t v = vld2_u8(src + x * 2); // [0] = blue/alpha, [1] = red/green
+			uint8x8x4_t p;
+			p.val[0] = vsri_n_u8(v.val[1], v.val[1], 4);
+			p.val[1] = vsli_n_u8(v.val[1], v.val[1], 4);
+			p.val[2] = vsri_n_u8(v.val[0], v.val[0], 4);
+			p.val[3] = vsli_n_u8(v.val[0], v.val[0], 4);
+			vst4_u8(dst + x * 4, p);
+		}
+	}
+#endif
+	for (; x < w; ++x) {
+		uint16_t v;
+		std::memcpy(&v, src + x * 2, 2);
+		uint8_t* p = dst + x * 4;
+		if (rgb565) {
+			const int r = v >> 11, g = (v >> 5) & 63, b = v & 31;
+			p[0] = static_cast<uint8_t>((r << 3) | (r >> 2));
+			p[1] = static_cast<uint8_t>((g << 2) | (g >> 4));
+			p[2] = static_cast<uint8_t>((b << 3) | (b >> 2));
+			p[3] = 255;
+		} else {
+			p[0] = static_cast<uint8_t>((v >> 12) * 17);
+			p[1] = static_cast<uint8_t>(((v >> 8) & 15) * 17);
+			p[2] = static_cast<uint8_t>(((v >> 4) & 15) * 17);
+			p[3] = static_cast<uint8_t>((v & 15) * 17);
+		}
+	}
+}
 
 // vitaGL copies the whole texture when glTexSubImage2D hits a recently drawn one (1 MB
 // for the message window). Write only the changed rows into its memory instead.
 // The GPU may still be reading it for the previous frame: a one-frame tear is possible.
-static bool write_texture_in_place(SDL_Texture* tex, const SDL_Rect& r, const uint8_t* src, int src_pitch) {
+// 16-bit sources are expanded on the way: SDL would convert them through a temporary buffer.
+static bool write_texture_in_place(SDL_Texture* tex, const SDL_Rect& r, const uint8_t* src, int src_pitch,
+								   PixelFormat fmt) {
 	if (SDL_GL_BindTexture(tex, nullptr, nullptr) != 0) return false; // also flushes queued draws
 	const SceGxmTexture* gxm = vglGetGxmTexture(GL_TEXTURE_2D);
 	uint8_t* dst = static_cast<uint8_t*>(vglGetTexDataPointer(GL_TEXTURE_2D));
@@ -26,7 +79,11 @@ static bool write_texture_in_place(SDL_Texture* tex, const SDL_Rect& r, const ui
 		const size_t stride = static_cast<size_t>((sceGxmTextureGetWidth(gxm) + 7) & ~7u) * 4;
 		dst += static_cast<size_t>(r.y) * stride + static_cast<size_t>(r.x) * 4;
 		for (int y = 0; y < r.h; ++y, dst += stride, src += src_pitch) {
-			std::memcpy(dst, src, static_cast<size_t>(r.w) * 4);
+			if (fmt == PixelFormat::RGBA8888) {
+				std::memcpy(dst, src, static_cast<size_t>(r.w) * 4);
+			} else {
+				expand_row(src, dst, r.w, fmt == PixelFormat::RGB565);
+			}
 		}
 	}
 	SDL_GL_UnbindTexture(tex);
@@ -301,13 +358,16 @@ SDL_Texture* Renderer::sync_texture(int canvas_id, const Canvas2D& canvas) {
 		// on ABGR8888 UI textures even when the upload succeeds, so ignore the return code.
 		bool written = false;
 #ifdef PLATFORM_VITA
-		// Only a recently drawn texture pays for the copy; new and idle ones go through SDL.
-		if (cur.version != 0 && frame_num_ - cur.last_used_frame <= 4 && fmt == PixelFormat::RGBA8888 &&
-			!canvas.is_half_res() && !canvas.is_file_backed()) {
+		// 16-bit images are written whole. Of the RGBA8888 ones only a recently drawn texture
+		// pays for the copy; new and idle ones go through SDL.
+		if (fmt != PixelFormat::RGBA8888) {
+			written = write_texture_in_place(cur.tex, SDL_Rect{0, 0, pw, ph}, canvas.pixels(), pitch, fmt);
+		} else if (cur.version != 0 && frame_num_ - cur.last_used_frame <= 4 &&
+				   !canvas.is_half_res() && !canvas.is_file_backed()) {
 			SDL_Rect r{0, 0, pw, ph};
 			if (has_dirty) r = SDL_Rect{dx, dy, dw, dh};
 			const uint8_t* ptr = canvas.pixels() + (static_cast<size_t>(r.y) * pw + r.x) * bpp;
-			written = write_texture_in_place(cur.tex, r, ptr, pitch);
+			written = write_texture_in_place(cur.tex, r, ptr, pitch, fmt);
 		}
 #endif
 		if (written) {
