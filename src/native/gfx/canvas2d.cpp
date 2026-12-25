@@ -160,6 +160,82 @@ inline uint8_t clamp_u8(int v) {
 
 } // namespace
 
+// Decoded pixels of images whose canvas no longer needs a CPU copy (uploaded to VRAM, or
+// over the runtime's cap). Buffers move in and out, so no copies and no duplicates.
+namespace {
+constexpr size_t kDecodedCacheBytes = 20 * 1024 * 1024;
+constexpr size_t kDecodedCacheMaxEntry = 5 * 1024 * 1024;
+constexpr size_t kDecodedCacheMinPool = 48 * 1024 * 1024;
+
+struct DecodedImage {
+	int width, height, phys_width, phys_height;
+	PixelFormat format;
+	bool half_res;
+	pixel_pool::PixelBuffer pixels;
+};
+
+class DecodedCache {
+public:
+	bool take(const std::string& path, DecodedImage& out) {
+		std::lock_guard<std::mutex> lock(mu_);
+		auto it = index_.find(path);
+		bool hit = it != index_.end();
+		if (hit) {
+			out = std::move(it->second->second);
+			used_ -= out.pixels.size();
+			lru_.erase(it->second);
+			index_.erase(it);
+		}
+		return hit;
+	}
+
+	void give(const std::string& path, DecodedImage&& image) {
+		size_t n = image.pixels.size();
+		if (n > kDecodedCacheMaxEntry) return;
+#ifdef PLATFORM_VITA
+		if (pixel_pool::capacity_bytes() < kDecodedCacheMinPool) return; // smaller fallback pool: no spare room
+#endif
+		std::lock_guard<std::mutex> lock(mu_);
+		if (index_.count(path)) return;
+		while (!lru_.empty() && used_ + n > kDecodedCacheBytes) {
+			drop_oldest_locked();
+		}
+		lru_.emplace_front(path, std::move(image));
+		index_[path] = lru_.begin();
+		used_ += n;
+	}
+
+	bool release_one() {
+		std::lock_guard<std::mutex> lock(mu_);
+		if (lru_.empty()) return false;
+		drop_oldest_locked();
+		return true;
+	}
+
+private:
+	void drop_oldest_locked() {
+		used_ -= lru_.back().second.pixels.size();
+		index_.erase(lru_.back().first);
+		lru_.pop_back();
+	}
+
+	using List = std::list<std::pair<std::string, DecodedImage>>; // front = newest
+	std::mutex mu_;
+	List lru_;
+	std::unordered_map<std::string, List::iterator> index_;
+	size_t used_ = 0;
+};
+
+// Never destroyed: its buffers must not be freed after pixel_pool::shutdown() at exit.
+DecodedCache& decoded_cache() {
+	static DecodedCache* cache = [] {
+		pixel_pool::set_release_cache_cb([] { return decoded_cache().release_one(); });
+		return new DecodedCache;
+	}();
+	return *cache;
+}
+} // namespace
+
 RGBA Gradient::sample(float t) const {
 	if (stops.empty()) return {0, 0, 0, 0};
 	if (t <= stops.front().offset) return stops.front().color;
@@ -288,6 +364,12 @@ bool Canvas2D::ensure_pixels_allocated() {
 
 void Canvas2D::unload_cpu_pixels() const {
 	if (!source_path_.empty() && !pixels_.empty()) {
+		try {
+			decoded_cache().give(source_path_, DecodedImage{width_, height_, phys_width_, phys_height_,
+															format_, half_res_, std::move(pixels_)});
+		} catch (const std::bad_alloc&) {
+			// No room for the bookkeeping: the pixels are simply freed.
+		}
 		pixels_.clear();
 		pixels_.shrink_to_fit();
 	}
@@ -572,6 +654,17 @@ bool Canvas2D::ensure_pixels_loaded() const {
 		return false;
 	}
 
+	DecodedImage cached;
+	if (decoded_cache().take(source_path_, cached)) {
+		const_cast<Canvas2D*>(this)->width_ = cached.width;
+		const_cast<Canvas2D*>(this)->height_ = cached.height;
+		phys_width_ = cached.phys_width;
+		phys_height_ = cached.phys_height;
+		format_ = cached.format;
+		half_res_ = cached.half_res;
+		pixels_ = std::move(cached.pixels);
+		return true;
+	}
 	// Reloadable from game.pak and dropped after GPU upload: the churning class.
 	pixel_pool::AllocKindScope kind(pixel_pool::Kind::FileImage);
 	const std::string& full_path = source_path_;

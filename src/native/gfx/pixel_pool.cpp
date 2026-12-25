@@ -19,6 +19,7 @@ namespace pixel_pool {
 namespace {
 
 std::atomic<OomReclaimFn> g_oom_cb{nullptr};
+std::atomic<ReleaseCacheFn> g_release_cb{nullptr};
 
 // Diagnostics only; relaxed throughout. Allocation happens on the ImageLoader workers as
 // well as the main thread, so these have to be atomic even though nothing reads them hot.
@@ -348,6 +349,10 @@ void shutdown() {
 #endif
 }
 
+void set_release_cache_cb(ReleaseCacheFn cb) {
+	g_release_cb.store(cb, std::memory_order_release);
+}
+
 void set_oom_reclaim_cb(OomReclaimFn cb) {
 	g_oom_cb.store(cb, std::memory_order_release);
 }
@@ -359,10 +364,14 @@ void* alloc_bytes(size_t n) {
 	const Kind kind = t_kind;
 	for (int attempt = 0; attempt < 2; ++attempt) {
 		if (poolable) {
-			std::lock_guard<std::mutex> lock(g_mu);
-			if (void* p = try_alloc_pool_locked(n, kind)) {
-				return p;
-			}
+			// Caches give way first; the callback frees through this allocator, so no lock is held.
+			ReleaseCacheFn release = g_release_cb.load(std::memory_order_acquire);
+			do {
+				std::lock_guard<std::mutex> lock(g_mu);
+				if (void* p = try_alloc_pool_locked(n, kind)) {
+					return p;
+				}
+			} while (g_base && release && release());
 		}
 		if (void* p = std::malloc(n)) {
 			note_heap_alloc(p, n, poolable);

@@ -8,10 +8,14 @@
 namespace pixel_pool {
 
 using OomReclaimFn = void(*)();
+// Gives back one cached buffer; false when there is nothing left to give.
+using ReleaseCacheFn = bool(*)();
 
 void init();
 void shutdown();
 void set_oom_reclaim_cb(OomReclaimFn cb);
+// Called while the pool cannot serve a request, before it spills to newlib.
+void set_release_cache_cb(ReleaseCacheFn cb);
 
 void* alloc_bytes(size_t n);
 void free_bytes(void* ptr) noexcept;
