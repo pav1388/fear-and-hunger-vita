@@ -461,7 +461,7 @@ int main(int argc, char** argv) {
 					int kc = controller_btn_to_dom_keycode(ev.cbutton.button);
 					if (kc) js.dispatch_key(false, kc);
 				} else if (ev.type == SDL_CONTROLLERAXISMOTION) {
-					constexpr int kDeadzone = 12000;
+					constexpr int kDeadzone = 19661; // 60% of the stick travel
 					if (ev.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX) {
 						bool l = ev.caxis.value < -kDeadzone;
 						bool r = ev.caxis.value > kDeadzone;
@@ -491,11 +491,11 @@ int main(int argc, char** argv) {
 				}
 				prev_vita_btns = cur;
 
-				// Left analog stick (0..255, center 128)
-				bool l = cdata.lx < 80;
-				bool r = cdata.lx > 176;
-				bool u = cdata.ly < 80;
-				bool d = cdata.ly > 176;
+				// Left analog stick (0..255, center 128), 60% dead zone as above
+				bool l = cdata.lx < 51;
+				bool r = cdata.lx > 205;
+				bool u = cdata.ly < 51;
+				bool d = cdata.ly > 205;
 				if (l != stick_left) { stick_left = l; js.dispatch_key(l, 37); }
 				if (r != stick_right) { stick_right = r; js.dispatch_key(r, 39); }
 				if (u != stick_up) { stick_up = u; js.dispatch_key(u, 38); }
