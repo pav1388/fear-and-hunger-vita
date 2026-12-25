@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <sys/stat.h>
@@ -524,8 +526,65 @@ static bool read_file_bytes_impl(const std::string& full_path, std::vector<uint8
 static std::atomic<unsigned long long> g_read_bytes_total{0};
 static std::atomic<size_t> g_read_bytes_largest{0};
 
+// LRU of image files as stored on the card (still LZ4-packed inside), so an image the
+// renderer or JS cache dropped comes back without card I/O. Lives in the newlib heap.
+namespace {
+constexpr size_t kImageFileCacheBytes = 6 * 1024 * 1024;
+constexpr size_t kImageFileCacheMaxEntry = kImageFileCacheBytes / 4;
+
+class ImageFileCache {
+public:
+	bool get(const std::string& path, std::vector<uint8_t>& out) {
+		Data data;
+		{
+			std::lock_guard<std::mutex> lock(mu_);
+			auto it = index_.find(path);
+			if (it == index_.end()) return false;
+			lru_.splice(lru_.begin(), lru_, it->second);
+			data = it->second->second;
+		}
+		out = *data; // outside the lock: the two loader threads and the main thread share it
+		return true;
+	}
+
+	void put(const std::string& path, const std::vector<uint8_t>& bytes) {
+		if (bytes.empty() || bytes.size() > kImageFileCacheMaxEntry) return;
+		Data data = std::make_shared<const std::vector<uint8_t>>(bytes);
+		std::lock_guard<std::mutex> lock(mu_);
+		if (index_.count(path)) return; // another thread got there first
+		while (!lru_.empty() && used_ + data->size() > kImageFileCacheBytes) {
+			used_ -= lru_.back().second->size();
+			index_.erase(lru_.back().first);
+			lru_.pop_back();
+		}
+		lru_.emplace_front(path, data);
+		index_[path] = lru_.begin();
+		used_ += data->size();
+	}
+
+private:
+	using Data = std::shared_ptr<const std::vector<uint8_t>>;
+	using List = std::list<std::pair<std::string, Data>>; // front = most recently used
+	std::mutex mu_;
+	List lru_;
+	std::unordered_map<std::string, List::iterator> index_;
+	size_t used_ = 0;
+};
+
+ImageFileCache g_image_files;
+
+bool is_image_file(const std::string& path) {
+	size_t dot = path.find_last_of('.');
+	if (dot == std::string::npos) return false;
+	return path.compare(dot, std::string::npos, ".mvtex") == 0 || path.compare(dot, std::string::npos, ".png") == 0;
+}
+} // namespace
+
 bool read_file_bytes(const std::string& full_path, std::vector<uint8_t>& out) {
+	const bool image = is_image_file(full_path);
+	if (image && g_image_files.get(full_path, out)) return true;
 	if (!read_file_bytes_impl(full_path, out)) return false;
+	if (image) g_image_files.put(full_path, out);
 	size_t n = out.capacity();
 	g_read_bytes_total.fetch_add(n, std::memory_order_relaxed);
 	size_t cur = g_read_bytes_largest.load(std::memory_order_relaxed);
