@@ -5,7 +5,7 @@ This directory contains technical documentation, system architecture references,
 ## Documentation Index
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md):
-  Runtime architecture: design rationale, component breakdown, `MVPAK001` archive and `MVT2` / `MVTX` texture formats, memory management, and PS Vita performance optimizations.
+  Runtime architecture: design rationale, component breakdown, `MVPAK001` archive and `MVT2` / `MVTX` texture formats, memory management, rendering/text/audio hot paths, performance optimizations, and controls.
 
 - [`SHIMS.md`](SHIMS.md):
   Reference for the JS shim: the `manifest.json` load order, the `MV` patch registry and its feature flags, and the ten modules in `src/shim/` (browser environment, Canvas2D/DOM, native-backed PIXI, MV core hooks, data/save, memory, render, gameplay, debug).
@@ -14,4 +14,4 @@ This directory contains technical documentation, system architecture references,
   Static Hermes PS Vita port: portability patch set, linker and runtime notes, lexical `eval()` patching, build instructions, and hardware verification status.
 
 - [`RESOURCES.md`](RESOURCES.md):
-  Asset audit, `tools/bundle.py` pipeline, and Vita memory budget.
+  Asset audit, `tools/bundle.py` pipeline, and Vita memory budget, including the three-tier image cache and logging behavior.

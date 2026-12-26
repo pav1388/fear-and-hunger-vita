@@ -52,9 +52,11 @@ Pull requests and bug reports are highly encouraged! Feel free to open an issue 
 To build the interpreter, just run:
 
 ```
-docker compose run --rm vita         # normal build
-docker compose run --rm vita --debug # debug build (enables profiling)
+docker compose run --rm vita         # normal build (errors only in debug.log)
+docker compose run --rm vita --debug # debug build (profiling + full debug.log)
 ```
+
+On Vita the log is written to `ux0:data/funger/debug.log`. Release builds compile info-level logging out so the memory card is not flushed on every line; `--debug` restores the full log and the profiling output (see [docs/RESOURCES.md](docs/RESOURCES.md)).
 
 ## License
 
